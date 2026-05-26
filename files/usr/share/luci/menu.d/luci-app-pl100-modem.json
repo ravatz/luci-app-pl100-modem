@@ -1,0 +1,13 @@
+{
+	"admin/status/pl100_modem": {
+		"title": "PL100 LTE Modem",
+		"order": 8,
+		"action": {
+			"type": "view",
+			"path": "status/pl100_modem"
+		},
+		"depends": {
+			"acl": [ "luci-app-pl100-modem" ]
+		}
+	}
+}

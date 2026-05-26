@@ -1,0 +1,442 @@
+#!/bin/sh
+set -eu
+
+BASE="${BASE:-http://169.254.0.1}"
+USER="${MODEM_USER:-admin}"
+PASS="${MODEM_PASS:-admin}"
+PROFILE="${MODEM_PROFILE:-auto}"
+PDP_TYPE="${MODEM_PDP_TYPE:-0}"
+COOKIE_JAR="/tmp/pl100-luci-modem-cookies"
+STOK_FILE="/tmp/pl100-luci-modem-stok"
+HEARTBEAT_FILE="/tmp/pl100-luci-modem-heartbeat"
+LOGOUT_REQUEST_FILE="/tmp/pl100-luci-modem-logout-request"
+WATCHDOG_PID_FILE="/tmp/pl100-luci-modem-watchdog.pid"
+LOGOUT_DELAY="${MODEM_LOGOUT_DELAY:-15}"
+WATCH_INTERVAL="${MODEM_WATCH_INTERVAL:-5}"
+UA="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+STOK=""
+
+cleanup() {
+	:
+}
+trap cleanup EXIT
+
+now() {
+	date +%s
+}
+
+touch_heartbeat() {
+	now > "$HEARTBEAT_FILE"
+}
+
+save_stok() {
+	[ -n "${STOK:-}" ] && printf '%s\n' "$STOK" > "$STOK_FILE"
+}
+
+get_tag() {
+	sed -n "s:.*<$1>\\(.*\\)</$1>.*:\\1:p" | head -n 1
+}
+
+decode_xml() {
+	sed \
+		-e 's/&#32;/ /g' \
+		-e 's/&#45;/-/g' \
+		-e 's/&#47;/\//g' \
+		-e 's/&#95;/_/g' \
+		-e 's/&amp;/\&/g'
+}
+
+json_escape() {
+	sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+tag_json() {
+	name="$1"
+	tag="$2"
+	value="$(printf '%s\n' "$XML_ALL" | get_tag "$tag" | decode_xml | json_escape)"
+	printf '"%s":"%s"' "$name" "$value"
+}
+
+xml_tag() {
+	printf '%s\n' "$1" | get_tag "$2" | decode_xml
+}
+
+operator_name() {
+	case "$1" in
+		51000|51002|51008) printf 'Smartfren' ;;
+		51001) printf 'Indosat Ooredoo Hutchison' ;;
+		51009|51028) printf 'XL Axiata' ;;
+		51010) printf 'Telkomsel' ;;
+		51011) printf 'XL Axiata' ;;
+		51021) printf 'Indosat Ooredoo Hutchison' ;;
+		51089) printf '3 / Tri' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+curl_get() {
+	curl -fsS --max-time 10 -A "$UA" -b "$COOKIE_JAR" -c "$COOKIE_JAR" "$@"
+}
+
+curl_post() {
+	curl -fsS --max-time 10 -A "$UA" -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+		-H "Content-Type: application/x-www-form-urlencoded" "$@"
+}
+
+do_logout() {
+	[ -z "${STOK:-}" ] && [ -s "$STOK_FILE" ] && STOK="$(cat "$STOK_FILE")"
+	[ -n "${STOK:-}" ] && curl_post \
+		-H "X-Stok: $STOK" \
+		-H "Origin: $BASE" \
+		-H "Referer: $BASE/lte_internet_setting.html" \
+		--data "Command=logoutAllusers&input_URN=$USER&rand_PWD=$PASS" \
+		"$BASE/cgi-bin/login.cgi" >/dev/null 2>&1 || true
+	rm -f "$COOKIE_JAR" "$STOK_FILE" "$HEARTBEAT_FILE" "$LOGOUT_REQUEST_FILE" "$WATCHDOG_PID_FILE"
+}
+
+start_watchdog() {
+	if [ -s "$WATCHDOG_PID_FILE" ]; then
+		watchdog_pid="$(cat "$WATCHDOG_PID_FILE")"
+		kill -0 "$watchdog_pid" >/dev/null 2>&1 && return 0
+	fi
+
+	(
+		while :; do
+			sleep "$LOGOUT_DELAY"
+			[ -s "$HEARTBEAT_FILE" ] || continue
+			last_heartbeat="$(cat "$HEARTBEAT_FILE")"
+			current_time="$(date +%s)"
+			if [ $((current_time - last_heartbeat)) -ge "$LOGOUT_DELAY" ]; then
+				/usr/libexec/pl100-modem logout >/dev/null 2>&1 || true
+				exit 0
+			fi
+		done
+	) >/dev/null 2>&1 &
+	printf '%s\n' "$!" > "$WATCHDOG_PID_FILE"
+}
+
+login() {
+	if [ -s "$STOK_FILE" ]; then
+		STOK="$(cat "$STOK_FILE")"
+		if api_get internetsetting GetInitState >/dev/null 2>&1; then
+			return 0
+		fi
+	fi
+
+	curl_get "$BASE/Login.html" >/dev/null
+	LOGIN_STOK="$(curl_get -H "Referer: $BASE/Login.html" "$BASE/cgi-bin/login.cgi?Command=getLoginStok" | get_tag login_stok)"
+	[ -n "$LOGIN_STOK" ] || return 1
+
+	curl_post \
+		-H "X-Stok: $LOGIN_STOK" \
+		-H "Origin: $BASE" \
+		-H "Referer: $BASE/Login.html" \
+		--data "Command=logoutAllusers&input_URN=$USER&rand_PWD=$PASS" \
+		"$BASE/cgi-bin/login.cgi" >/dev/null || true
+
+	curl_post \
+		-H "X-Stok: $LOGIN_STOK" \
+		-H "Origin: $BASE" \
+		-H "Referer: $BASE/Login.html" \
+		--data "Command=setLOGINvalue&input_URN=$USER&rand_PWD=$PASS" \
+		"$BASE/cgi-bin/login.cgi" >/dev/null
+
+	PAGE="$(curl_get "$BASE/lte_internet_setting.html")"
+	STOK="$(printf '%s\n' "$PAGE" | sed -n 's/.*<meta name="stok" content="\([^"]*\)".*/\1/p' | head -n 1)"
+	[ -n "$STOK" ] || return 1
+	save_stok
+}
+
+refresh_stok() {
+	new_stok="$(printf '%s\n' "$1" | get_tag sess_stok || true)"
+	if [ -n "$new_stok" ]; then
+		STOK="$new_stok"
+		save_stok
+	fi
+}
+
+api_get() {
+	resp="$(curl_get \
+		-H "X-Stok: $STOK" \
+		-H "Referer: $BASE/lte_internet_setting.html" \
+		"$BASE/cgi-bin/$1.cgi?Command=$2")"
+	refresh_stok "$resp"
+	printf '%s\n' "$resp"
+}
+
+api_get_ref() {
+	resp="$(curl_get \
+		-H "X-Stok: $STOK" \
+		-H "Referer: $BASE/$3" \
+		"$BASE/cgi-bin/$1.cgi?Command=$2")"
+	refresh_stok "$resp"
+	printf '%s\n' "$resp"
+}
+
+api_post() {
+	resp="$(curl_post \
+		-H "X-Stok: $STOK" \
+		-H "Origin: $BASE" \
+		-H "Referer: $BASE/lte_internet_setting.html" \
+		--data "$2" \
+		"$BASE/cgi-bin/$1.cgi")"
+	refresh_stok "$resp"
+	printf '%s\n' "$resp"
+}
+
+json_error() {
+	msg="$(printf '%s' "$1" | json_escape)"
+	printf '{"ok":false,"error":"%s"}\n' "$msg"
+	exit 1
+}
+
+signal_is_valid() {
+	plmn="$1"
+	service="$2"
+	signal="$3"
+	[ "$plmn" != "" ] && [ "$plmn" != "NONE" ] && [ "$service" = "Valid service" ] && [ "$signal" != "" ] && [ "$signal" != "0" ]
+}
+
+watch_is_enabled() {
+	/etc/init.d/pl100-modem-watch enabled >/dev/null 2>&1
+}
+
+watch_is_running() {
+	ps w | grep -q "[/]usr/libexec/pl100-modem watch"
+}
+
+watch_status() {
+	if watch_is_running; then
+		printf '{"ok":true,"watch_enabled":'
+		watch_is_enabled && printf 'true' || printf 'false'
+		printf ',"watch_running":true,"interval":%s}\n' "$WATCH_INTERVAL"
+	else
+		printf '{"ok":true,"watch_enabled":'
+		watch_is_enabled && printf 'true' || printf 'false'
+		printf ',"watch_running":false,"interval":%s}\n' "$WATCH_INTERVAL"
+	fi
+}
+
+watch_loop() {
+	while :; do
+		init_xml="$(api_get internetsetting GetInitState || true)"
+		state_xml="$(api_get internetsetting UpdateState || true)"
+		wireless_xml="$(api_get wirelessstatus GetWireless || true)"
+		top_xml="$(api_get topicons getTopIcons || true)"
+
+		if [ -z "$init_xml" ] || [ -z "$state_xml" ] || [ -z "$wireless_xml" ] || [ -z "$top_xml" ]; then
+			logger -t pl100-modem-watch "modem API read failed; retrying after session refresh"
+			do_logout
+			login || true
+			sleep "$WATCH_INTERVAL"
+			continue
+		fi
+
+		data_state="$(xml_tag "$state_xml" data_state)"
+		default_pdn="$(xml_tag "$init_xml" default_pdn)"
+		data_pdn="$(xml_tag "$init_xml" data_pdn)"
+		plmn="$(xml_tag "$wireless_xml" interPLMN)"
+		service="$(xml_tag "$wireless_xml" Status_Service)"
+		signal="$(xml_tag "$top_xml" SigalData)"
+
+		if signal_is_valid "$plmn" "$service" "$signal"; then
+			if [ "$data_state" != "Connected" ]; then
+				if [ "$default_pdn" != "1" ]; then
+					data_profile="$(echo "$data_pdn" | cut -d, -f2)"
+					data_pdp="$(echo "$data_pdn" | cut -d, -f3)"
+					[ -n "$data_profile" ] || data_profile="auto"
+					[ -n "$data_pdp" ] || data_pdp="0"
+					api_post internetsetting "Command=PDNcfgSetting&connection_mode=1&profile_data=$data_profile&pdp_type=$data_pdp&voip_connection_mode=2&profile_voip=auto&voip_pdp_type=0" >/dev/null || true
+				fi
+
+				api_post internetsetting "Command=DataManualConnect&lte_manual_dataconn=Connect&profile_data=$PROFILE&pdp_type=$PDP_TYPE" >/dev/null || true
+				logger -t pl100-modem-watch "valid signal found; requested data connect"
+			fi
+		fi
+
+		touch_heartbeat
+		sleep "$WATCH_INTERVAL"
+	done
+}
+
+action="${1:-status}"
+CONNECT_SKIPPED="false"
+SKIP_REASON=""
+case "$action" in
+	watch-start)
+		/etc/init.d/pl100-modem-watch enable >/dev/null 2>&1 || true
+		/etc/init.d/pl100-modem-watch restart >/dev/null 2>&1 || true
+		watch_status
+		exit 0
+		;;
+	watch-stop)
+		/etc/init.d/pl100-modem-watch stop >/dev/null 2>&1 || true
+		/etc/init.d/pl100-modem-watch disable >/dev/null 2>&1 || true
+		watch_status
+		exit 0
+		;;
+	watch-status)
+		watch_status
+		exit 0
+		;;
+	heartbeat)
+		touch_heartbeat
+		start_watchdog
+		printf '{"ok":true,"heartbeat":true}\n'
+		exit 0
+		;;
+	logout)
+		do_logout
+		printf '{"ok":true,"logged_out":true}\n'
+		exit 0
+		;;
+	logout-later)
+		request_time="$(now)"
+		printf '%s\n' "$request_time" > "$LOGOUT_REQUEST_FILE"
+		(
+			sleep "$LOGOUT_DELAY"
+			last_heartbeat=0
+			logout_request=0
+			[ -s "$HEARTBEAT_FILE" ] && last_heartbeat="$(cat "$HEARTBEAT_FILE")"
+			[ -s "$LOGOUT_REQUEST_FILE" ] && logout_request="$(cat "$LOGOUT_REQUEST_FILE")"
+			current_time="$(date +%s)"
+			if [ "$logout_request" -le "$request_time" ] && [ "$last_heartbeat" -le "$request_time" ] && [ $((current_time - last_heartbeat)) -ge "$LOGOUT_DELAY" ]; then
+				/usr/libexec/pl100-modem logout >/dev/null 2>&1 || true
+			fi
+		) >/dev/null 2>&1 &
+		printf '{"ok":true,"logout_later":true,"delay":%s}\n' "$LOGOUT_DELAY"
+		exit 0
+		;;
+esac
+
+login || json_error "modem login failed"
+touch_heartbeat
+[ "$action" != "watch" ] && start_watchdog
+
+case "$action" in
+	watch)
+		watch_loop
+		;;
+	connect)
+		pre_wireless_xml="$(api_get wirelessstatus GetWireless)"
+		pre_top_xml="$(api_get topicons getTopIcons)"
+		pre_plmn="$(xml_tag "$pre_wireless_xml" interPLMN)"
+		pre_service="$(xml_tag "$pre_wireless_xml" Status_Service)"
+		pre_signal="$(xml_tag "$pre_top_xml" SigalData)"
+
+		if ! signal_is_valid "$pre_plmn" "$pre_service" "$pre_signal"; then
+			CONNECT_SKIPPED="true"
+			SKIP_REASON="no_signal"
+		else
+			api_post internetsetting "Command=DataManualConnect&lte_manual_dataconn=Connect&profile_data=$PROFILE&pdp_type=$PDP_TYPE" >/dev/null
+		fi
+		;;
+	alwayson)
+		init_xml="$(api_get internetsetting GetInitState)"
+		data_pdn="$(printf '%s\n' "$init_xml" | get_tag data_pdn)"
+		voice_pdn="$(printf '%s\n' "$init_xml" | get_tag voice_pdn)"
+		data_profile="$(echo "$data_pdn" | cut -d, -f2)"
+		data_pdp="$(echo "$data_pdn" | cut -d, -f3)"
+		voice_mode="$(echo "$voice_pdn" | cut -d, -f1)"
+		voice_profile="$(echo "$voice_pdn" | cut -d, -f2)"
+		voice_pdp="$(echo "$voice_pdn" | cut -d, -f3)"
+		[ -n "$data_profile" ] || data_profile="auto"
+		[ -n "$data_pdp" ] || data_pdp="0"
+		[ -n "$voice_mode" ] || voice_mode="2"
+		[ -n "$voice_profile" ] || voice_profile="auto"
+		[ -n "$voice_pdp" ] || voice_pdp="0"
+		api_post internetsetting "Command=PDNcfgSetting&connection_mode=1&profile_data=$data_profile&pdp_type=$data_pdp&voip_connection_mode=$voice_mode&profile_voip=$voice_profile&voip_pdp_type=$voice_pdp" >/dev/null
+		;;
+	status) ;;
+	*) json_error "unknown action" ;;
+esac
+
+init_xml="$(api_get internetsetting GetInitState)"
+state_xml="$(api_get internetsetting UpdateState)"
+wireless_xml="$(api_get wirelessstatus GetWireless)"
+top_xml="$(api_get topicons getTopIcons)"
+network_xml="$(api_get_ref status getLocalNetworkStatusASP status.html || true)"
+XML_ALL="$init_xml
+$state_xml
+$wireless_xml
+$top_xml
+$network_xml"
+PLMN="$(printf '%s\n' "$XML_ALL" | get_tag interPLMN | decode_xml)"
+OPERATOR="$(operator_name "$PLMN" | json_escape)"
+
+printf '{'
+printf '"ok":true'
+printf ',"watch_enabled":'
+watch_is_enabled && printf 'true' || printf 'false'
+printf ',"watch_running":'
+watch_is_running && printf 'true' || printf 'false'
+printf ',"watch_interval":%s' "$WATCH_INTERVAL"
+printf ',"connect_skipped":%s' "$CONNECT_SKIPPED"
+if [ -n "$SKIP_REASON" ]; then
+	printf ',"skip_reason":"%s"' "$(printf '%s' "$SKIP_REASON" | json_escape)"
+fi
+printf ','
+tag_json default_state default_state
+printf ','
+tag_json data_state data_state
+printf ','
+tag_json voice_state voice_state
+printf ','
+tag_json data_pdn data_pdn
+printf ','
+tag_json default_pdn default_pdn
+printf ','
+tag_json lte_status lte_status
+printf ','
+tag_json signal_level SigalData
+printf ','
+tag_json service Status_Service
+printf ','
+tag_json plmn interPLMN
+printf ','
+printf '"operator":"%s"' "$OPERATOR"
+printf ','
+tag_json frequency interFrequency
+printf ','
+tag_json bandwidth interBandwidth
+printf ','
+tag_json band CURBAND
+printf ','
+tag_json pci interpci
+printf ','
+tag_json eci interECI
+printf ','
+tag_json enb intereNBid
+printf ','
+tag_json cell interCellid
+printf ','
+tag_json rssi interrssi
+printf ','
+tag_json rsrp interrsrp
+printf ','
+tag_json rsrq interrsrq
+printf ','
+tag_json sinr intersinr
+printf ','
+tag_json scc_freq SCC_FREQ
+printf ','
+tag_json scc_bandwidth SCC_BANDWIDTH
+printf ','
+tag_json roam Status_Roam
+printf ','
+tag_json wan_status ConnectedStatusStr
+printf ','
+tag_json wan_ipv4 getWanIp
+printf ','
+tag_json wan_dns1 getDns1
+printf ','
+tag_json wan_dns2 getDns2
+printf ','
+tag_json wan_ipv6 getWanIpv6
+printf ','
+tag_json wan_dns3 getDns3
+printf ','
+tag_json wan_dns4 getDns4
+printf ','
+tag_json pdn_type pdntype
+printf '}\n'

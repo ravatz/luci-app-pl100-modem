@@ -1,0 +1,10 @@
+dist/
+build/
+*.ipk
+*.tar.gz
+*.bin
+*.zst
+*.log
+cookies*.txt
+*cookies*
+.DS_Store

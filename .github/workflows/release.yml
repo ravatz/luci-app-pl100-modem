@@ -1,0 +1,69 @@
+name: Build release IPK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      OPENWRT_VERSION: 21.02.7
+      OPENWRT_TARGET: ramips
+      OPENWRT_SUBTARGET: mt7621
+      OPENWRT_SDK_URL: https://archive.openwrt.org/releases/21.02.7/targets/ramips/mt7621/openwrt-sdk-21.02.7-ramips-mt7621_gcc-8.4.0_musl.Linux-x86_64.tar.xz
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl file gawk gettext libncurses5-dev libssl-dev python3 rsync unzip xz-utils
+
+      - name: Download OpenWrt SDK
+        run: |
+          curl -L "$OPENWRT_SDK_URL" -o /tmp/openwrt-sdk.tar.xz
+          tar -xf /tmp/openwrt-sdk.tar.xz -C /tmp
+          echo "SDK_DIR=$(find /tmp -maxdepth 1 -type d -name 'openwrt-sdk-*' | head -n 1)" >> "$GITHUB_ENV"
+
+      - name: Build package with OpenWrt SDK
+        run: |
+          mkdir -p "$SDK_DIR/package/luci-app-pl100-modem"
+          rsync -a --delete \
+            --exclude '.git' \
+            --exclude '.github' \
+            --exclude 'dist' \
+            ./ "$SDK_DIR/package/luci-app-pl100-modem/"
+          make -C "$SDK_DIR" defconfig
+          make -C "$SDK_DIR" package/luci-app-pl100-modem/compile V=s
+          mkdir -p dist
+          find "$SDK_DIR/bin/packages" -name 'luci-app-pl100-modem_*.ipk' -exec cp {} dist/ \;
+          test -n "$(find dist -name 'luci-app-pl100-modem_*.ipk' -print -quit)"
+
+      - name: Generate checksum
+        run: |
+          cd dist
+          sha256sum *.ipk > SHA256SUMS
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-pl100-modem-ipk
+          path: |
+            dist/*.ipk
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.ipk
+            dist/SHA256SUMS

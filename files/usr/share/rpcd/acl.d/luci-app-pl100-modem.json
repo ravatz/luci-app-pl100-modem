@@ -1,0 +1,23 @@
+{
+	"luci-app-pl100-modem": {
+		"description": "Grant access to PL100 LTE modem status",
+		"read": {
+			"cgi-io": [ "exec" ],
+			"file": {
+				"/usr/libexec/pl100-modem status": [ "exec" ],
+				"/usr/libexec/pl100-modem heartbeat": [ "exec" ],
+				"/usr/libexec/pl100-modem logout-later": [ "exec" ],
+				"/usr/libexec/pl100-modem watch-status": [ "exec" ]
+			}
+		},
+		"write": {
+			"cgi-io": [ "exec" ],
+			"file": {
+				"/usr/libexec/pl100-modem connect": [ "exec" ],
+				"/usr/libexec/pl100-modem alwayson": [ "exec" ],
+				"/usr/libexec/pl100-modem watch-start": [ "exec" ],
+				"/usr/libexec/pl100-modem watch-stop": [ "exec" ]
+			}
+		}
+	}
+}
